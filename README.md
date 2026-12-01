@@ -16,7 +16,7 @@ by Project Nayuki, written for embedded firmware and usable anywhere.
   (see [Performance](#performance)).
 
 We use it in two places: the firmware of an ESP32-S3 industrial bridge, which
-shows a setup QR Code on a small LCD, and dTouchView, the companion application
+shows a setup QR Code on a small LCD, and DWeb, the companion application
 that provisions those bridges, built with GCC on Linux and with MSVC on Windows.
 
 ## Requirements
