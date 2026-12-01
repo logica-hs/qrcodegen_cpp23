@@ -1,0 +1,101 @@
+// Regression tests for qrcodegen.hpp, built and run on the host. From the
+// repository root:
+//   g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic -I. tests/regression.cpp -o qr-regression
+// and again with -DNDEBUG. With MSVC (checked with VS 2026, cl 19.52), from the
+// "x64 Native Tools Command Prompt":
+//   cl /nologo /std:c++23 /permissive- /W4 /WX /O2 /EHsc /I. tests\regression.cpp /Fe:qr-regression.exe
+// The macro must be defined BEFORE the header is first included.
+#define QRCODEGEN_ENABLE_SELF_TESTS
+#include "qrcodegen.hpp"
+
+#include <array>
+#include <cstdio>
+#include <string_view>
+
+namespace {
+using namespace qrcodegen;
+
+constexpr bool factory_cases() {
+    std::array<std::uint8_t, 4> b{};
+    b.fill(0xFF);
+    const auto n = Segment::makeNumericInto("1234", b);
+    // 123 on 10 bits, followed by 4 on 4 bits; the last two bits are zero.
+    if (n.numChars != 4 || n.bitLength != 14 || n.data.size() != 2 ||
+        b[0] != 0x1E || b[1] != 0xD0 || b[2] != 0xFF) return false;
+    b.fill(0xFF);
+    const auto a = Segment::makeAlphanumericInto("AB", b);
+    // 10*45+11 = 461, on 11 bits.
+    if (a.bitLength != 11 || a.data.size() != 2 ||
+        b[0] != 0x39 || b[1] != 0xA0 || b[2] != 0xFF) return false;
+    b.fill(0xFF);
+    const auto odd = Segment::makeAlphanumericInto("A", b);
+    if (odd.bitLength != 6 || b[0] != 0x28 || b[1] != 0xFF) return false;
+    b.fill(0xFF);
+    const auto empty = Segment::makeNumericInto("", b);
+    if (empty.bitLength != 0 || !empty.data.empty() || b[0] != 0xFF) return false;
+    constexpr std::array<long, 6> values{127, 128, 16383, 16384, 999999, 0};
+    constexpr std::array<int, 6> lengths{8, 16, 16, 24, 24, 8};
+    constexpr std::array<std::array<std::uint8_t, 3>, 6> expected{{
+        {0x7F, 0, 0}, {0x80, 0x80, 0}, {0xBF, 0xFF, 0},
+        {0xC0, 0x40, 0}, {0xCF, 0x42, 0x3F}, {0, 0, 0}
+    }};
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        b.fill(0xFF);
+        const auto e = Segment::makeEciInto(values[i], b);
+        if (e.bitLength != lengths[i] || b[3] != 0xFF) return false;
+        for (std::size_t j = 0; j < 3; ++j)
+            if (b[j] != expected[i][j]) return false;
+    }
+    return true;
+}
+static_assert(factory_cases());
+
+bool compare_paths(std::string_view text, Ecc ecc, Mask mask, bool boost) {
+    constexpr auto capacity = buffer_len_for_version(2);
+    std::array<std::uint8_t, capacity> a{}, t{}, b{}, u{}, payload{};
+    a.fill(0xA5); t.fill(0xFF); b.fill(0xA5); u.fill(0xFF);
+    const auto direct = QrCode::encodeText(text, a, t, ecc, 1, 2, mask, boost);
+    Segment seg{};
+    if (!text.empty()) {
+        if (Segment::isNumeric(text)) seg = Segment::makeNumericInto(text, payload);
+        else if (Segment::isAlphanumeric(text)) seg = Segment::makeAlphanumericInto(text, payload);
+        else seg = Segment::makeBytes(text);
+    }
+    const std::span<const Segment> segments{&seg, text.empty() ? std::size_t{0} : std::size_t{1}};
+    const auto explicit_segments = QrCode::encodeSegmentsAdvanced(segments, b, u, ecc, 1, 2, mask, boost);
+    if (!direct || !explicit_segments || direct->size() != explicit_segments->size()) return false;
+    const auto x = direct->data(), y = explicit_segments->data();
+    return x.size() == y.size() && std::ranges::equal(x, y);
+}
+
+constexpr bool constexpr_paths() {
+    constexpr auto cap = buffer_len_for_version(1);
+    for (std::string_view text : {"", "1234", "AB"}) {
+        std::array<std::uint8_t, cap> b{}, t{};
+        const auto qr = QrCode::encodeText(text, b, t, Ecc::low, 1, 1, Mask::m0, false);
+        if (!qr || qr->size() != 21) return false;
+    }
+    return true;
+}
+static_assert(constexpr_paths());
+} // namespace
+
+int main() {
+    if (!factory_cases()) return 1;
+    constexpr char binary_text[]{'a', '\0', static_cast<char>(0xFF)};
+    constexpr std::array<std::string_view, 6> text_cases{
+        "", "1234", "AB", "hello", "123456789012345", "HELLO WORLD"
+    };
+    for (int e = 0; e < 4; ++e)
+        for (int m = -1; m < 8; ++m)
+            for (bool boost : {false, true}) {
+                for (auto text : text_cases)
+                    if (!compare_paths(text, static_cast<Ecc>(e), static_cast<Mask>(m), boost)) {
+                        std::fputs("encodeText / explicit segments comparison failed\n", stderr);
+                        return 1;
+                    }
+                if (!compare_paths(std::string_view{binary_text, sizeof binary_text},
+                                   static_cast<Ecc>(e), static_cast<Mask>(m), boost)) return 1;
+            }
+    std::puts("Regression tests passed");
+}
