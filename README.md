@@ -12,8 +12,8 @@ by Project Nayuki, written for embedded firmware and usable anywhere.
   read-only data — including text in byte mode.
 - **Same output as the C library**: checked module by module against Nayuki's C
   implementation on 4,680 cases (see [Verification](#verification)).
-- **About 2.5–2.9× faster** than the C library built with the same compiler
-  (see [Performance](#performance)).
+- **About 2.5–3.3× faster** than the C library built with the same compiler and
+  options (see [Performance](#performance)).
 
 We use it in two places: the firmware of an ESP32-S3 industrial bridge, which
 shows a setup QR Code on a small LCD, and DWeb, the companion application
@@ -133,7 +133,7 @@ The factories:
 
 | Factory | Notes |
 |---|---|
-| `Segment::makeBytes(span)` / `makeBytes(string_view)` | a view over your data, no copy |
+| `Segment::makeBytes(span)` / `makeBytes(string_view)` | a view over your data, no copy; beyond 4,095 bytes the encoding returns `DataCapacityExceeded` |
 | `Segment::makeNumericInto(digits, buf)` | packs the digits into `buf` |
 | `Segment::makeAlphanumericInto(text, buf)` | packs the text into `buf` |
 | `Segment::makeEciInto(value, buf)` | ECI designator (0..999,999), 3-byte `buf` |
@@ -144,8 +144,13 @@ The factories:
 
 - **Preconditions are checked with `assert`**, not at run time: buffer sizes,
   `1 <= minVersion <= maxVersion <= 40`, ECC and mask in range, `out` and `temp`
-  distinct. With `NDEBUG` a violated precondition is undefined behavior.
-  Factories (`make*`) are unchecked in the same way.
+  not overlapping, segment data not inside `out` and at least as long as its
+  `bitLength`. With `NDEBUG` a violated precondition is undefined behavior.
+  `makeNumericInto`, `makeAlphanumericInto` and `makeEciInto` are unchecked in the
+  same way (content and buffer size).
+- **Lengths are checked even with `NDEBUG`**: `makeBytes` with more than 4,095
+  bytes, or a hand-built `Segment` whose `numChars` or `bitLength` is out of range,
+  makes the encoding return `DataCapacityExceeded`.
 - `encodeText` produces **one segment**, it does not split the text into an
   optimal mix of modes.
 - No ECI is added automatically. Text with non-ASCII characters goes out as its
@@ -156,30 +161,45 @@ The factories:
 ## Performance
 
 Average time per encoding with automatic mask selection, against Nayuki's C library
-built with the same compiler and flags, on the same x64 PC:
+built with the same compiler and options — `NDEBUG` on **both** sides — on the
+same x64 PC:
 
 | Compiler | Case | C library | This header | Ratio |
 |---|---|---|---|---|
-| MSVC 2026 `/O2` | setup URL (45 bytes, version 3) | 0.26 ms | 0.09 ms | 2.5–2.8× |
-| MSVC 2026 `/O2` | 2953 bytes, version 40 | 9.3 ms | 3.4 ms | 2.7–2.9× |
-| GCC 15.2 `-O2 -DNDEBUG` (Linux) | setup URL (45 bytes, version 3) | 0.20 ms | 0.08 ms | 2.5× |
-| GCC 15.2 `-O2 -DNDEBUG` (Linux) | 2953 bytes, version 40 | 7.6 ms | 2.8 ms | 2.7× |
+| MSVC 2026 `/O2 /DNDEBUG` | setup URL (45 bytes, version 3) | 0.24 ms | 0.09 ms | 2.5–2.7× |
+| MSVC 2026 `/O2 /DNDEBUG` | 2953 bytes, version 40 | 9.3 ms | 3.25 ms | 2.8–2.9× |
+| GCC 15.2 `-O2 -DNDEBUG` (Linux) | setup URL (45 bytes, version 3) | 0.15 ms | 0.045 ms | 3.2–3.3× |
+| GCC 15.2 `-O2 -DNDEBUG` (Linux) | 2953 bytes, version 40 | 6.2 ms | 1.9 ms | 3.2–3.3× |
 
-Times are from one run; the ratio is the range seen over several runs. On other
-processors the absolute times differ — run `tests/vs_nayuki.cpp` to measure yours.
+Times are from one run; the ratio is the range seen over several runs. Building the
+C library without `NDEBUG` makes it about 30% slower and inflates the ratio, so
+measure both sides with the same flags. Nothing here was measured on a
+microcontroller; on other processors the absolute times differ — run
+`tests/vs_nayuki.cpp` to measure yours.
 
 Where the gain comes from:
 
 - **mask selection**: the bitmap goes from one mask to the next with a single XOR
-  pass (at most 9 passes instead of 17 for apply-and-undo), and the penalty score
-  stops as soon as it exceeds the best one so far;
-- **penalty score**: linear indexing, a 2×2 sliding window for rule N2, `popcount`
-  for the dark-module count;
-- **Reed–Solomon**: a doubled `exp` table removes `% 255`, and `log(factor)` is
-  looked up once per data byte;
+  pass (at most 9 passes instead of 17 for apply-and-undo). The pass works on whole
+  bytes: the eight masks repeat every 6 columns and 12 rows, so each mask row is a
+  24-bit pattern from a 384-byte table, rotated into place, and rows where two
+  masks agree are skipped. The penalty score stops as soon as it exceeds the best
+  one so far;
+- **penalty score**: linear indexing, a 2×2 sliding window for rule N2, the
+  finder-pattern run history kept in a ring (no shifting), `popcount` over 4 bytes
+  at a time for the dark-module count;
+- **Reed–Solomon**: a doubled `exp` table removes `% 255`, the divisor is kept as
+  the logarithms of its coefficients (all nonzero, checked at compile time), and
+  `log(factor)` is looked up once per data byte;
 - **bit packing**: up to 16 bits written with at most 3 byte operations, segments
   copied a byte at a time;
+- **no reloads**: loops that write the bitmap keep their spans in local variables,
+  so the compiler does not reload them after every byte store;
 - **clearing** limited to the chosen version, not the whole buffer.
+
+On targets without a `popcount` instruction (such as the Xtensa ESP32-S3) the ring
+history and the 4-byte `popcount` also remove a `memmove` call at every color change
+and three out of four `__popcountsi2` calls.
 
 ## Verification
 
@@ -196,8 +216,9 @@ MSVC, with and without `NDEBUG`, and under AddressSanitizer + UBSan. A deliberat
 alphanumeric, ECI at 127/128/16383/16384/999999) and that `encodeText` gives the
 same bytes as the equivalent explicit segments.
 
-The header also contains compile-time self-tests (GF(2⁸) tables, full encodings,
-reused buffers). They are off by default; enable them in **one** translation unit:
+The header also contains compile-time self-tests (GF(2⁸) tables, Reed–Solomon
+divisors without zero coefficients, the mask table against the formulas of the
+standard on all 177×177 modules, full encodings, reused buffers). They are off by default; enable them in **one** translation unit:
 
 ```cpp
 #define QRCODEGEN_ENABLE_SELF_TESTS
@@ -214,18 +235,21 @@ GCC:
 
 ```sh
 g++ -std=c++23 -O2 -Wall -Wextra -I. tests/regression.cpp -o qr-regression && ./qr-regression
-gcc -O2 -c tests/nayuki/qrcodegen.c -o qrcodegen_c.o
-g++ -std=c++23 -O2 -Wall -Wextra -I. -Itests/nayuki tests/vs_nayuki.cpp qrcodegen_c.o -o qr-vs-nayuki && ./qr-vs-nayuki
+gcc -O2 -DNDEBUG -c tests/nayuki/qrcodegen.c -o qrcodegen_c.o
+g++ -std=c++23 -O2 -DNDEBUG -Wall -Wextra -I. -Itests/nayuki tests/vs_nayuki.cpp qrcodegen_c.o -o qr-vs-nayuki && ./qr-vs-nayuki
 ```
 
 MSVC (x64 Native Tools Command Prompt):
 
 ```bat
 cl /nologo /std:c++23 /permissive- /W4 /WX /O2 /EHsc /I. tests\regression.cpp /Fe:qr-regression.exe
-cl /nologo /c /O2 /TC tests\nayuki\qrcodegen.c /Fo:qrcodegen_c.obj
-cl /nologo /std:c++23 /permissive- /W4 /WX /O2 /EHsc /I. /Itests\nayuki tests\vs_nayuki.cpp qrcodegen_c.obj /Fe:qr-vs-nayuki.exe
+cl /nologo /c /O2 /DNDEBUG /TC tests\nayuki\qrcodegen.c /Fo:qrcodegen_c.obj
+cl /nologo /std:c++23 /permissive- /W4 /WX /O2 /DNDEBUG /EHsc /I. /Itests\nayuki tests\vs_nayuki.cpp qrcodegen_c.obj /Fe:qr-vs-nayuki.exe
 qr-regression.exe && qr-vs-nayuki.exe
 ```
+
+The `NDEBUG` builds above are the ones for timing; for the module comparison, build
+`vs_nayuki.cpp` without `NDEBUG` as well, so the asserts run.
 
 ## License and credits
 

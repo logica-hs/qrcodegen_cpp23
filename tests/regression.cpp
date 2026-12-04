@@ -78,10 +78,51 @@ constexpr bool constexpr_paths() {
     return true;
 }
 static_assert(constexpr_paths());
+
+// makeBytes beyond 4095 bytes: the segment is returned, but the encoding rejects it
+// with DataCapacityExceeded (even with NDEBUG). Checked at compile time and at run time.
+constexpr bool bytes_too_long() {
+    std::array<std::uint8_t, 4096> data{};
+    std::array<std::uint8_t, buffer_len_max> out{}, temp{};
+    const auto big = Segment::makeBytes(data);
+    const auto r = QrCode::encodeSegments({&big, 1}, out, temp, Ecc::low);
+    return !r && r.error() == EncodeError::DataCapacityExceeded;
+}
+static_assert(bytes_too_long());
+
+// The byte-mode maximum, 2953 bytes, still fits (version 40, ECC low). Run time only:
+// at compile time a version 40 exceeds MSVC's step limit.
+bool bytes_max_fits() {
+    std::array<std::uint8_t, 2953> data{};
+    std::array<std::uint8_t, buffer_len_max> out{}, temp{};
+    const auto max = Segment::makeBytes(data);
+    const auto ok = QrCode::encodeSegmentsAdvanced({&max, 1}, out, temp, Ecc::low,
+                                                   40, 40, Mask::m0, false);
+    return ok && ok->size() == 177;
+}
+
+// The buffer overlap check (used by the asserts): adjacent ranges pass, ranges that
+// overlap by even one byte do not.
+bool disjoint_cases() {
+    std::array<std::uint8_t, 100> buf{};
+    const std::span<std::uint8_t> s{buf};
+    return detail::disjoint(s.first(50), s.subspan(50))
+        && detail::disjoint(s.subspan(50), s.first(50))
+        && !detail::disjoint(s.first(51), s.subspan(50))
+        && !detail::disjoint(s.subspan(10, 5), s.subspan(12, 1))
+        && detail::disjoint(s.first(0), s);
+}
 } // namespace
 
 int main() {
-    if (!factory_cases()) return 1;
+    if (!factory_cases() || !bytes_too_long() || !bytes_max_fits()) {
+        std::fputs("Byte-mode segments at the limit: wrong result\n", stderr);
+        return 1;
+    }
+    if (!disjoint_cases()) {
+        std::fputs("Buffer overlap check is wrong\n", stderr);
+        return 1;
+    }
     constexpr char binary_text[]{'a', '\0', static_cast<char>(0xFF)};
     constexpr std::array<std::string_view, 6> text_cases{
         "", "1234", "AB", "hello", "123456789012345", "HELLO WORLD"

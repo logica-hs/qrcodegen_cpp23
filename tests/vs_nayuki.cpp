@@ -4,16 +4,19 @@
 // modules, and must fail in the same cases. Before every encoding the header's
 // buffers are dirtied, as happens in firmware that reuses them.
 // At the end it measures the average time per encoding with automatic mask
-// selection (the numbers in the table at the top of qrcodegen.hpp).
+// selection (the numbers in the table at the top of qrcodegen.hpp). For timing,
+// give NDEBUG to BOTH sides: the C library with asserts enabled is about 30%
+// slower and inflates the ratio.
 //
 // Needs qrcodegen.c and qrcodegen.h from https://github.com/nayuki/QR-Code-generator
 // (folder c/), copied into tests/nayuki/. From the repository root, in the
 // "x64 Native Tools Command Prompt":
-//   cl /nologo /c /O2 /TC tests\nayuki\qrcodegen.c /Fo:qrcodegen_c.obj
-//   cl /nologo /std:c++23 /permissive- /W4 /WX /O2 /EHsc /I. /Itests\nayuki tests\vs_nayuki.cpp qrcodegen_c.obj /Fe:qr-vs-nayuki.exe
+//   cl /nologo /c /O2 /DNDEBUG /TC tests\nayuki\qrcodegen.c /Fo:qrcodegen_c.obj
+//   cl /nologo /std:c++23 /permissive- /W4 /WX /O2 /DNDEBUG /EHsc /I. /Itests\nayuki tests\vs_nayuki.cpp qrcodegen_c.obj /Fe:qr-vs-nayuki.exe
 // With GCC (C++23):
-//   gcc -O2 -c tests/nayuki/qrcodegen.c -o qrcodegen_c.o
-//   g++ -std=c++23 -O2 -Wall -Wextra -I. -Itests/nayuki tests/vs_nayuki.cpp qrcodegen_c.o -o qr-vs-nayuki
+//   gcc -O2 -DNDEBUG -c tests/nayuki/qrcodegen.c -o qrcodegen_c.o
+//   g++ -std=c++23 -O2 -DNDEBUG -Wall -Wextra -I. -Itests/nayuki tests/vs_nayuki.cpp qrcodegen_c.o -o qr-vs-nayuki
+// For the module comparison a build without NDEBUG (asserts enabled) is useful too.
 // Exits with 0 when every case matches.
 #define QRCODEGEN_ENABLE_SELF_TESTS
 #include "qrcodegen.hpp"
