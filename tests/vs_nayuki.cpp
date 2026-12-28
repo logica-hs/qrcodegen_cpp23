@@ -63,25 +63,31 @@ void report(const char* what, std::size_t len, int e, int m, bool boost, int vmi
 
 void check_text(const std::string& s, int e, int m, bool boost, int vmin, int vmax) {
     ++cases;
-    dirty();
     const bool cOk = qrcodegen_encodeText(s.c_str(), cTmp.data(), cQr.data(),
                                           static_cast<qrcodegen_Ecc>(e), vmin, vmax,
                                           static_cast<qrcodegen_Mask>(m), boost);
-    const auto h = qrcodegen::QrCode::encodeText(s, hQr, hTmp, static_cast<qrcodegen::Ecc>(e),
-                                                 vmin, vmax, static_cast<qrcodegen::Mask>(m), boost);
-    if (!same(h, cOk)) report("text", s.size(), e, m, boost, vmin, vmax);
+    const auto run = [&]<qrcodegen::Variant V>() {
+        dirty();
+        return same(qrcodegen::QrCode::encodeText<V>(s, hQr, hTmp, static_cast<qrcodegen::Ecc>(e),
+                                                 vmin, vmax, static_cast<qrcodegen::Mask>(m), boost), cOk);
+    };
+    if (!run.template operator()<qrcodegen::Variant::compact>()
+        || !run.template operator()<qrcodegen::Variant::fast>()) report("text", s.size(), e, m, boost, vmin, vmax);
 }
 
 void check_binary(const std::vector<std::uint8_t>& d, int e, int m, bool boost) {
     ++cases;
-    dirty();
     std::ranges::copy(d, cTmp.begin());
     const bool cOk = qrcodegen_encodeBinary(cTmp.data(), d.size(), cQr.data(),
                                             static_cast<qrcodegen_Ecc>(e), 1, 40,
                                             static_cast<qrcodegen_Mask>(m), boost);
-    const auto h = qrcodegen::QrCode::encodeBinary(d, hQr, hTmp, static_cast<qrcodegen::Ecc>(e),
-                                                   1, 40, static_cast<qrcodegen::Mask>(m), boost);
-    if (!same(h, cOk)) report("binary", d.size(), e, m, boost, 1, 40);
+    const auto run = [&]<qrcodegen::Variant V>() {
+        dirty();
+        return same(qrcodegen::QrCode::encodeBinary<V>(d, hQr, hTmp, static_cast<qrcodegen::Ecc>(e),
+                                                   1, 40, static_cast<qrcodegen::Mask>(m), boost), cOk);
+    };
+    if (!run.template operator()<qrcodegen::Variant::compact>()
+        || !run.template operator()<qrcodegen::Variant::fast>()) report("binary", d.size(), e, m, boost, 1, 40);
 }
 
 template <class F>
@@ -148,10 +154,15 @@ int main() {
                                  qrcodegen_Mask_AUTO, true);
         }, reps);
         const double th = ms_per_encoding([&] {
-            (void)qrcodegen::QrCode::encodeText(*s, hQr, hTmp, qrcodegen::Ecc::low, 1, 40,
+            (void)qrcodegen::QrCode::encodeText<qrcodegen::Variant::compact>(*s, hQr, hTmp, qrcodegen::Ecc::low, 1, 40,
                                                 qrcodegen::Mask::auto_, true);
         }, reps);
-        std::printf("%-11s C library %.3f ms, header %.3f ms (%.1fx)\n", name, tc, th, tc / th);
+        const double tf = ms_per_encoding([&] {
+            (void)qrcodegen::QrCode::encodeText<qrcodegen::Variant::fast>(*s, hQr, hTmp, qrcodegen::Ecc::low, 1, 40,
+                                                qrcodegen::Mask::auto_, true);
+        }, reps * 3);
+        std::printf("%-11s C library %.3f ms, compact %.3f ms (%.1fx), fast %.3f ms (%.1fx)\n",
+                    name, tc, th, tc / th, tf, tc / tf);
     }
     return mismatches == 0 ? 0 : 1;
 }

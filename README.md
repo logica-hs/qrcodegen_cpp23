@@ -13,8 +13,10 @@ by Project Nayuki, written for embedded firmware and usable anywhere.
 - **Same output as Nayuki's libraries**: checked module by module against the C
   library on 4,680 cases and against the C++ library on 3,000 random multi-segment
   symbols (see [Verification](#verification)).
-- **About 2.8–3.5× faster than the C library and 3.4–6× faster than the C++ library**,
-  built with the same compiler and options (see [Performance](#performance)).
+- **Two variants, same symbol**: `compact` (default) saves memory, `fast` saves time;
+  you choose at each call (see [Variants](#variants)).
+- **Faster than Nayuki's C and C++ libraries** built with the same compiler and options:
+  about 3–6× with `compact`, 11–36× with `fast` (see [Performance](#performance)).
 
 We use it in two places: the firmware of an ESP32-S3 industrial bridge, which
 shows a setup QR Code on a small LCD, and DWeb, the companion application
@@ -79,6 +81,33 @@ static_assert(kHelloQr[0] == 21);
 Automatic mask selection over large versions may exceed the compiler's default
 constexpr step limit; a fixed mask and small versions stay well within it.
 
+## Variants
+
+Picking the best mask means computing a penalty score up to eight times, and this takes
+most of the encoding time. The header offers two ways to do it:
+
+```cpp
+auto a = QrCode::encodeText(text, out, temp, Ecc::low);                  // Variant::compact
+auto b = QrCode::encodeText<Variant::fast>(text, out, temp, Ecc::low);   // same symbol
+```
+
+| | `Variant::compact` (default) | `Variant::fast` |
+|---|---|---|
+| How the penalty is computed | one module at a time | 32 or 64 modules at a time |
+| Time, setup URL (GCC, x64) | 0.05 ms | 0.016 ms |
+| Time, 2953 bytes, version 40 (GCC, x64) | 2.2 ms | 0.32 ms |
+| Code of `encodeText` on ESP32-S3 (`-O2`) | 9.3 KB | 11.1 KB |
+| Stack on ESP32-S3, deepest call chain | about 0.5 KB | about 1.1 KB |
+| Buffers provided by the caller | same | same |
+
+- Use `compact` when flash or stack is tight, or when a symbol is encoded only now and
+  then: it is what our own firmware does.
+- Use `fast` on PCs and servers, or when you encode many symbols or large versions.
+- With a fixed mask no penalty is computed: `fast` gives no advantage.
+
+All the encoding functions take the variant as a template argument. The program contains
+only the variants it uses; using both costs 12.0 KB, because the rest of the code is shared.
+
 ## API overview
 
 Everything is in `namespace qrcodegen`.
@@ -116,6 +145,7 @@ with `boostEcl` the error correction level is raised as long as it still fits.
 | Enum | Values |
 |---|---|
 | `Ecc` | `low` (~7%), `medium` (~15%), `quartile` (~25%), `high` (~30%) |
+| `Variant` | `compact` (default), `fast`: template argument of the encoding functions, see [Variants](#variants) |
 | `Mask` | `auto_` (choose by penalty score), `m0` … `m7` |
 | `Mode` | `numeric`, `alphanumeric`, `byte`, `kanji`, `eci` |
 
@@ -170,15 +200,24 @@ Average time per encoding with automatic mask selection, against Nayuki's origin
 and C++ libraries built with the same compiler and options — `NDEBUG` on **all**
 sides — on the same x64 PC:
 
-| Compiler | Case | C library | C++ library | This header | vs C | vs C++ |
-|---|---|---|---|---|---|---|
-| MSVC 2026 `/O2 /DNDEBUG` | setup URL (45 bytes, version 3) | 0.22 ms | 0.28 ms | 0.08 ms | 2.8–3.0× | 3.6–3.8× |
-| MSVC 2026 `/O2 /DNDEBUG` | 2953 bytes, version 40 | 8.9 ms | 9.9 ms | 2.9 ms | 3.1–3.4× | 3.4–3.6× |
-| GCC 15.2 `-O2 -DNDEBUG` (Linux) | setup URL (45 bytes, version 3) | 0.17 ms | 0.29 ms | 0.05 ms | 3.2–3.4× | 5.6–6.0× |
-| GCC 15.2 `-O2 -DNDEBUG` (Linux) | 2953 bytes, version 40 | 7.5 ms | 10.8 ms | 2.1 ms | 3.5× | 5.2–5.3× |
+| Compiler | Case | C library | C++ library | `compact` | `fast` |
+|---|---|---|---|---|---|
+| MSVC 2026 `/O2 /DNDEBUG` | setup URL (45 bytes, version 3) | 0.22 ms | 0.28 ms | 0.07 ms | 0.013 ms |
+| MSVC 2026 `/O2 /DNDEBUG` | 2953 bytes, version 40 | 8.9 ms | 10.0 ms | 3.0 ms | 0.33 ms |
+| GCC 15.2 `-O2 -DNDEBUG` (Linux) | setup URL (45 bytes, version 3) | 0.18 ms | 0.31 ms | 0.05 ms | 0.016 ms |
+| GCC 15.2 `-O2 -DNDEBUG` (Linux) | 2953 bytes, version 40 | 7.6 ms | 11.3 ms | 2.2 ms | 0.32 ms |
 
-Measured in December 2026, running the three libraries in turn. Times are typical
-values; each ratio is the range of the medians of three series. Building
+How many times faster:
+
+| Compiler | Case | `compact` vs C | `compact` vs C++ | `fast` vs C | `fast` vs C++ |
+|---|---|---|---|---|---|
+| MSVC 2026 | setup URL | 2.7–3.2× | 3.2–4.2× | 16–18× | 19–23× |
+| MSVC 2026 | version 40 | 2.9–3.3× | 3.2–3.6× | 26–28× | 26–30× |
+| GCC 15.2 | setup URL | 3.5–3.6× | 5.8–6.2× | 11–12× | 19–20× |
+| GCC 15.2 | version 40 | 3.5–3.6× | 5.1–5.3× | 23–25× | 34–36× |
+
+Measured in December 2026, running the libraries in turn. Times are the medians of three
+series; each ratio is the range over the three series. Building
 Nayuki's libraries without `NDEBUG` makes them slower and inflates the ratio, so measure
 all sides with the same flags. Nothing here was measured on a microcontroller; on other
 processors the absolute times differ — run `tests/vs_nayuki.cpp` and
@@ -191,7 +230,7 @@ Memory and code size compared with the C++ library:
 | Heap, setup URL (GCC, x64) | 93 allocations, 4.4 KB peak | none |
 | Heap, 2953 bytes, version 40 (GCC, x64) | 484 allocations, 46 KB peak | none |
 | Buffers provided by the caller | none | 2 × `buffer_len_for_version(maxVersion)`: 2 × 107 bytes for version 3, 2 × 3,918 for version 40 |
-| Code for ESP32-S3 (GCC 15.2 `-O2`) | 20.8 KB (whole library, needs exceptions) | 9.3 KB (`encodeText`, no exceptions) |
+| Code for ESP32-S3 (GCC 15.2 `-O2`) | 20.8 KB (whole library, needs exceptions) | 9.3 KB `compact`, 11.1 KB `fast` (`encodeText`, no exceptions) |
 
 The C++ library returns a self-contained object and reports misuse with exceptions; this
 header returns a view over your buffer and checks preconditions with `assert`.
@@ -207,6 +246,10 @@ Where the gain comes from:
 - **penalty score**: linear indexing, a 2×2 sliding window for rule N2, the
   finder-pattern run history kept in a ring (no shifting), `popcount` over 4 bytes
   at a time for the dark-module count;
+- **penalty score, `fast` variant**: each row becomes a few 32- or 64-bit words, and runs,
+  2×2 blocks and finder-like patterns are found with shifts, ANDs and `popcount`, by row
+  and by column in a single pass. Finder-like patterns larger than the basic size are
+  rare: they are located with a filter and checked one by one;
 - **Reed–Solomon**: a doubled `exp` table removes `% 255`, the divisor is kept as
   the logarithms of its coefficients (all nonzero, checked at compile time), and
   `log(factor)` is looked up once per data byte;
@@ -223,6 +266,8 @@ and three out of four `__popcountsi2` calls.
 
 ## Verification
 
+Both variants go through every test below, on 64-bit and on 32-bit words.
+
 `tests/vs_nayuki.cpp` encodes the same inputs with this header and with Nayuki's C
 library and compares **every module**. It covers numeric, alphanumeric, byte and
 empty texts up to and just past maximum capacity, version boundaries 9/10 and
@@ -235,12 +280,14 @@ MSVC, with and without `NDEBUG`, and under AddressSanitizer + UBSan. A deliberat
 `tests/vs_nayuki_cpp.cpp` compares the header with Nayuki's **C++** library on random
 symbols made of 0 to 5 segments of every mode (numeric, alphanumeric, byte, kanji, ECI),
 with random versions, ECC levels, masks and boost. Besides the modules it compares
-version, actual ECC level and mask. Result: **3,000 cases (2,155 with several segments,
-222 too long), 0 mismatches**, with the same compilers and sanitizers.
+version, actual ECC level and mask. Result: **3,000 cases (2,134 with several segments,
+209 too long), 0 mismatches**, with the same compilers and sanitizers.
 
 `tests/regression.cpp` checks the segment factories bit by bit (numeric,
 alphanumeric, ECI at 127/128/16383/16384/999999) and that `encodeText` gives the
-same bytes as the equivalent explicit segments, also when the text lives in `temp`.
+same bytes as the equivalent explicit segments, also when the text lives in `temp`. It
+also compares the penalty of the two variants on 20,000 purpose-built bitmaps full of runs
+and finder-like patterns of every size, which real symbols hardly contain.
 
 The header also contains compile-time self-tests (GF(2⁸) tables, Reed–Solomon
 divisors without zero coefficients, the mask table against the formulas of the

@@ -129,17 +129,21 @@ int main() {
         const int vmin = all ? 1 : pick(1, 40), vmax = all ? 40 : pick(vmin, 40);
         const int e = pick(0, 3), m = pick(0, 1) != 0 ? -1 : pick(0, 7);
         const bool boost = pick(0, 1) != 0;
-        for (auto* v : {&out, &temp})
-            for (auto& b : *v) b = static_cast<std::uint8_t>(rng());
         std::optional<nayuki::QrCode> n;
         try {
             n = nayuki::QrCode::encodeSegments(s.theirs, static_cast<nayuki::QrCode::Ecc>(e), vmin, vmax, m, boost);
         } catch (const nayuki::data_too_long&) {
             ++rejected;
         }
-        const auto h = ours::QrCode::encodeSegmentsAdvanced(s.mine, out, temp, static_cast<ours::Ecc>(e),
-                                                            vmin, vmax, static_cast<ours::Mask>(m), boost);
-        if (!same(n, h) && ++mismatches <= 20)
+        const auto run = [&]<ours::Variant V>() {
+            for (auto* v : {&out, &temp})
+                for (auto& b : *v) b = static_cast<std::uint8_t>(rng());
+            return same(n, ours::QrCode::encodeSegmentsAdvanced<V>(s.mine, out, temp, static_cast<ours::Ecc>(e),
+                                                                   vmin, vmax, static_cast<ours::Mask>(m), boost));
+        };
+        const bool ok = run.template operator()<ours::Variant::compact>()
+                        && run.template operator()<ours::Variant::fast>();
+        if (!ok && ++mismatches <= 20)
             std::printf("MISMATCH %d: segments=%zu ecc=%d mask=%d boost=%d versions=%d..%d\n",
                         c, s.mine.size(), e, m, boost ? 1 : 0, vmin, vmax);
     }
@@ -156,9 +160,13 @@ int main() {
             (void)nayuki::QrCode::encodeText(s->c_str(), nayuki::QrCode::Ecc::LOW);
         }, reps);
         const double th = ms_per_encoding([&] {
-            (void)ours::QrCode::encodeText(*s, out, temp, ours::Ecc::low);
+            (void)ours::QrCode::encodeText<ours::Variant::compact>(*s, out, temp, ours::Ecc::low);
         }, reps);
-        std::printf("%-12s C++ library %.3f ms, header %.3f ms (%.1fx)\n", name, tn, th, tn / th);
+        const double tf = ms_per_encoding([&] {
+            (void)ours::QrCode::encodeText<ours::Variant::fast>(*s, out, temp, ours::Ecc::low);
+        }, reps * 3);
+        std::printf("%-12s C++ library %.3f ms, compact %.3f ms (%.1fx), fast %.3f ms (%.1fx)\n",
+                    name, tn, th, tn / th, tf, tn / tf);
     }
     return mismatches == 0 ? 0 : 1;
 }

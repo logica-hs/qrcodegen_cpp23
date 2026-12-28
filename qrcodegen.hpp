@@ -38,21 +38,35 @@
  * - Requires C++23 (std::expected, multidimensional operator[], std::unreachable,
  *   if consteval). Compiles cleanly with GCC 15 and MSVC 2026.
  *
+ * Two variants, same symbol. Only the computation of the penalty score that selects the
+ * mask changes, and the choice is made at each call:
+ *   QrCode::encodeText(...)                  compact, the default: less memory
+ *   QrCode::encodeText<Variant::fast>(...)   much faster, with more memory
+ *
+ *   ESP32-S3, GCC 15.2 -O2                   compact        fast
+ *   code of encodeText                        9.3 KB     11.1 KB   (both: 12.0 KB)
+ *   stack, deepest call chain                ~0.5 KB     ~1.1 KB
+ *   caller-provided buffers                     same        same
+ *
+ * The program contains only the variants it uses. With a fixed mask the penalty score is
+ * not computed, and fast gives no advantage.
+ *
  * Performance. Average time per encoding with automatic mask selection, compared to
  * Nayuki's two original libraries, C and C++, built with the same compiler and the
  * same options, NDEBUG included for all (same x64 PC, December 2026):
  *
- *   case                        C library      C++ library      this header
+ *   case                       C library    C++ library    compact    fast
  *   MSVC 2026 /O2
- *     URL, 45 bytes, vers. 3   0.22 ms (2.9x)   0.28 ms (3.7x)   0.08 ms
- *     2953 bytes, vers. 40      8.9 ms (3.1x)    9.9 ms (3.4x)    2.9 ms
+ *     URL, 45 bytes, vers. 3   0.22 ms       0.28 ms      0.07 ms   0.013 ms
+ *     2953 bytes, vers. 40      8.9 ms       10.0 ms       3.0 ms    0.33 ms
  *   GCC 15.2 -O2 (Linux)
- *     URL, 45 bytes, vers. 3   0.17 ms (3.4x)   0.29 ms (5.6x)   0.05 ms
- *     2953 bytes, vers. 40      7.5 ms (3.5x)   10.8 ms (5.2x)    2.1 ms
+ *     URL, 45 bytes, vers. 3   0.18 ms       0.31 ms      0.05 ms   0.016 ms
+ *     2953 bytes, vers. 40      7.6 ms       11.3 ms       2.2 ms    0.32 ms
  *
- * In parentheses, how many times faster this header is (median of three series: it
- * changes by up to 8% from one series to another). The C++ library also uses the heap:
- * 93 allocations and a 4.4 KB peak for the URL, 484 and 46 KB for version 40 (GCC).
+ * How many times faster, from the worst case to the best (medians of three series):
+ * compact 3.1-3.5 times the C library and 3.3-6 times the C++ one; fast 11-27 times the C
+ * library and 20-36 times the C++ one. The C++ library also uses the heap: 93 allocations
+ * and a 4.4 KB peak for the URL, 484 and 46 KB for version 40 (GCC).
  *
  * On another processor (such as a microcontroller) the absolute times change and
  * none of these numbers was measured there: the ratio shows the order of magnitude
@@ -67,7 +81,8 @@
  *   soon as it exceeds the best score found so far;
  * - penalty: modules read by linear index, 2x2 sliding window for N2, run history
  *   kept in a ring (no shifting), popcount over 4 bytes at a time for the dark
- *   modules;
+ *   modules; the fast variant compares 32 or 64 modules at once instead, in a single
+ *   pass over the rows (see getPenaltyScoreFast);
  * - Reed-Solomon: no `% 255`, divisor kept as the logarithms of its coefficients,
  *   log(factor) looked up once per data byte;
  * - bits: written in groups (at most 3 bytes touched per call), segments copied
@@ -100,6 +115,7 @@
 #include <limits>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #if !defined(__cpp_lib_expected) || !defined(__cpp_multidimensional_subscript)
@@ -124,6 +140,14 @@ enum class Ecc : std::int8_t {
 enum class Mask : std::int8_t {
     auto_ = -1,
     m0 = 0, m1, m2, m3, m4, m5, m6, m7,
+};
+
+// Variant of the automatic mask selection. The symbol is identical: only the way the
+// penalty score is computed changes. It is chosen at each call, for example
+// QrCode::encodeText<Variant::fast>(...), and the program contains only the variants it uses.
+enum class Variant : std::uint8_t {
+    compact,     // one module at a time: less code and less stack
+    fast,        // words of 32 or 64 modules: much faster, with more code and more stack
 };
 
 enum class Mode : std::uint8_t {
@@ -193,6 +217,18 @@ struct RunHistory {
         v[head] = len;
     }
 };
+
+// A row of the symbol for the fast variant: bit x = module x, zero (light) beyond the side.
+// The word is the natural one of the processor.
+using Word = std::conditional_t<(sizeof(void*) >= 8), std::uint64_t, std::uint32_t>;
+inline constexpr std::size_t kWordBits = std::numeric_limits<Word>::digits;
+using Row = std::array<Word, (177 + kWordBits - 1) / kWordBits>;
+
+[[nodiscard]] constexpr Word lowBits(int n) noexcept {
+    if (n <= 0)
+        return 0;
+    return n >= static_cast<int>(kWordBits) ? static_cast<Word>(~Word{0}) : static_cast<Word>((Word{1} << n) - 1);
+}
 
 [[nodiscard]] constexpr long absLong(long x) noexcept { return x < 0 ? -x : x; }
 
@@ -521,85 +557,40 @@ public:
     // the QrCode object is in use. `out` and `temp` must not overlap, and the text must
     // not live in `out`. It may live in `temp`, which the encoding overwrites.
     // The mode (numeric, alphanumeric, byte) is chosen automatically from the content.
+    template <Variant V = Variant::compact>
     [[nodiscard]] static constexpr std::expected<QrCode, EncodeError> encodeText(
             std::string_view text, std::span<std::uint8_t> out, std::span<std::uint8_t> temp,
             Ecc ecl,
             int minVersion = version_min, int maxVersion = version_max,
             Mask mask = Mask::auto_, bool boostEcl = true) noexcept {
-        assert(version_min <= minVersion && minVersion <= maxVersion && maxVersion <= version_max);
-        assert(detail::disjoint(out, temp));
-        assert(out.size() >= buffer_len_for_version(maxVersion));
-        assert(temp.size() >= buffer_len_for_version(maxVersion));
-        QrCode qr{out};
-        Segment seg{};
-        if (text.empty()) {
-            // No segments.
-        } else if (Segment::isNumeric(text)) {
-            if (!fits(Mode::numeric, text.size(), maxVersion))
-                return std::unexpected(EncodeError::DataCapacityExceeded);
-            seg = Segment::makeNumericInto(text, temp);
-        } else if (Segment::isAlphanumeric(text)) {
-            if (!fits(Mode::alphanumeric, text.size(), maxVersion))
-                return std::unexpected(EncodeError::DataCapacityExceeded);
-            seg = Segment::makeAlphanumericInto(text, temp);
-        } else {
-            if (text.size() > buffer_len_for_version(maxVersion) ||
-                !detail::calcSegmentBitLength(Mode::byte, text.size()))
-                return std::unexpected(EncodeError::DataCapacityExceeded);
-            // At compile time the text cannot be reinterpreted as bytes: it is copied
-            // into `temp`, which encodeSegmentsImpl reads (to build the bit stream in
-            // `out`) before reusing it for the codewords. At run time the segment points
-            // straight at the text.
-            if consteval {
-                for (std::size_t i = 0; i < text.size(); ++i)
-                    temp[i] = static_cast<std::uint8_t>(text[i]);
-                seg = Segment::makeBytes(temp.first(text.size()));
-            } else {
-                seg = Segment::makeBytes(text);
-            }
-        }
-        const std::span<const Segment> segments{&seg, text.empty() ? std::size_t{0} : std::size_t{1}};
-        if (!qr.encodeSegmentsImpl(segments, temp, ecl, minVersion, maxVersion, mask, boostEcl))
-            return std::unexpected(EncodeError::DataCapacityExceeded);
-        return qr;
+        return encodeTextImpl(text, out, temp, ecl, minVersion, maxVersion, mask, boostEcl,
+                              penaltyFunction<V>());
     }
 
+    template <Variant V = Variant::compact>
     [[nodiscard]] static constexpr std::expected<QrCode, EncodeError> encodeBinary(
             std::span<const std::uint8_t> data, std::span<std::uint8_t> out,
             std::span<std::uint8_t> temp, Ecc ecl,
             int minVersion = version_min, int maxVersion = version_max,
             Mask mask = Mask::auto_, bool boostEcl = true) noexcept {
-        assert(version_min <= minVersion && minVersion <= maxVersion && maxVersion <= version_max);
-        assert(detail::disjoint(out, temp));
-        assert(out.size() >= buffer_len_for_version(maxVersion));
-        assert(temp.size() >= buffer_len_for_version(maxVersion));
-        if (!detail::calcSegmentBitLength(Mode::byte, data.size()))
-            return std::unexpected(EncodeError::DataCapacityExceeded);
-        const Segment seg = Segment::makeBytes(data);
-        QrCode qr{out};
-        if (!qr.encodeSegmentsImpl({&seg, 1}, temp, ecl, minVersion, maxVersion, mask, boostEcl))
-            return std::unexpected(EncodeError::DataCapacityExceeded);
-        return qr;
+        return encodeBinaryImpl(data, out, temp, ecl, minVersion, maxVersion, mask, boostEcl,
+                                penaltyFunction<V>());
     }
 
+    template <Variant V = Variant::compact>
     [[nodiscard]] static constexpr std::expected<QrCode, EncodeError> encodeSegments(
             std::span<const Segment> segs, std::span<std::uint8_t> out,
             std::span<std::uint8_t> temp, Ecc ecl) noexcept {
-        return encodeSegmentsAdvanced(segs, out, temp, ecl, version_min, version_max, Mask::auto_, true);
+        return encodeSegmentsAdvanced<V>(segs, out, temp, ecl, version_min, version_max, Mask::auto_, true);
     }
 
+    template <Variant V = Variant::compact>
     [[nodiscard]] static constexpr std::expected<QrCode, EncodeError> encodeSegmentsAdvanced(
             std::span<const Segment> segs, std::span<std::uint8_t> out,
             std::span<std::uint8_t> temp, Ecc ecl,
             int minVersion, int maxVersion, Mask mask, bool boostEcl) noexcept {
-        assert(version_min <= minVersion && minVersion <= maxVersion && maxVersion <= version_max);
-        assert(detail::disjoint(out, temp));
-        assert(out.size() >= buffer_len_for_version(maxVersion));
-        assert(temp.size() >= buffer_len_for_version(maxVersion));
-        QrCode qr{out};
-        if (!qr.encodeSegmentsImpl(segs, temp, ecl, minVersion, maxVersion, mask, boostEcl))
-            return std::unexpected(EncodeError::DataCapacityExceeded);
-        return qr;
+        return encodeSegmentsAdvancedImpl(segs, out, temp, ecl, minVersion, maxVersion, mask, boostEcl,
+                                          penaltyFunction<V>());
     }
 
     [[nodiscard]] constexpr int size() const noexcept {
@@ -630,11 +621,105 @@ public:
     }
 
 private:
+    // Access to the private functions for the regression tests, which define it.
+    friend struct QrCodeTestAccess;
+
     std::span<std::uint8_t> modules_;
     Ecc ecl_ = Ecc::low;
     Mask mask_ = Mask::auto_;
 
     explicit constexpr QrCode(std::span<std::uint8_t> buf) noexcept : modules_(buf) {}
+
+    // Function that computes the penalty score in variant V. The public encode* functions are
+    // one-line templates that pass it to the engine, which is shared by the two variants.
+    using PenaltyFunction = long (QrCode::*)(long) const noexcept;
+
+    template <Variant V>
+    [[nodiscard]] static constexpr PenaltyFunction penaltyFunction() noexcept {
+        if constexpr (V == Variant::fast)
+            return &QrCode::getPenaltyScoreFast;
+        else
+            return &QrCode::getPenaltyScore;
+    }
+
+    // Bodies of the public encode* functions.
+    [[nodiscard]] static constexpr std::expected<QrCode, EncodeError> encodeTextImpl(
+            std::string_view text, std::span<std::uint8_t> out, std::span<std::uint8_t> temp,
+            Ecc ecl,
+            int minVersion, int maxVersion,
+            Mask mask, bool boostEcl,
+            PenaltyFunction penaltyScore) noexcept {
+        assert(version_min <= minVersion && minVersion <= maxVersion && maxVersion <= version_max);
+        assert(detail::disjoint(out, temp));
+        assert(out.size() >= buffer_len_for_version(maxVersion));
+        assert(temp.size() >= buffer_len_for_version(maxVersion));
+        QrCode qr{out};
+        Segment seg{};
+        if (text.empty()) {
+            // No segments.
+        } else if (Segment::isNumeric(text)) {
+            if (!fits(Mode::numeric, text.size(), maxVersion))
+                return std::unexpected(EncodeError::DataCapacityExceeded);
+            seg = Segment::makeNumericInto(text, temp);
+        } else if (Segment::isAlphanumeric(text)) {
+            if (!fits(Mode::alphanumeric, text.size(), maxVersion))
+                return std::unexpected(EncodeError::DataCapacityExceeded);
+            seg = Segment::makeAlphanumericInto(text, temp);
+        } else {
+            if (text.size() > buffer_len_for_version(maxVersion) ||
+                !detail::calcSegmentBitLength(Mode::byte, text.size()))
+                return std::unexpected(EncodeError::DataCapacityExceeded);
+            // At compile time the text cannot be reinterpreted as bytes: it is copied
+            // into `temp`, which encodeBits reads (to build the bit stream in
+            // `out`) before reusing it for the codewords. At run time the segment points
+            // straight at the text.
+            if consteval {
+                for (std::size_t i = 0; i < text.size(); ++i)
+                    temp[i] = static_cast<std::uint8_t>(text[i]);
+                seg = Segment::makeBytes(temp.first(text.size()));
+            } else {
+                seg = Segment::makeBytes(text);
+            }
+        }
+        const std::span<const Segment> segments{&seg, text.empty() ? std::size_t{0} : std::size_t{1}};
+        if (!qr.encodeBits(segments, temp, ecl, minVersion, maxVersion, mask, boostEcl, penaltyScore))
+            return std::unexpected(EncodeError::DataCapacityExceeded);
+        return qr;
+    }
+
+    [[nodiscard]] static constexpr std::expected<QrCode, EncodeError> encodeBinaryImpl(
+            std::span<const std::uint8_t> data, std::span<std::uint8_t> out,
+            std::span<std::uint8_t> temp, Ecc ecl,
+            int minVersion, int maxVersion,
+            Mask mask, bool boostEcl,
+            PenaltyFunction penaltyScore) noexcept {
+        assert(version_min <= minVersion && minVersion <= maxVersion && maxVersion <= version_max);
+        assert(detail::disjoint(out, temp));
+        assert(out.size() >= buffer_len_for_version(maxVersion));
+        assert(temp.size() >= buffer_len_for_version(maxVersion));
+        if (!detail::calcSegmentBitLength(Mode::byte, data.size()))
+            return std::unexpected(EncodeError::DataCapacityExceeded);
+        const Segment seg = Segment::makeBytes(data);
+        QrCode qr{out};
+        if (!qr.encodeBits({&seg, 1}, temp, ecl, minVersion, maxVersion, mask, boostEcl, penaltyScore))
+            return std::unexpected(EncodeError::DataCapacityExceeded);
+        return qr;
+    }
+
+    [[nodiscard]] static constexpr std::expected<QrCode, EncodeError> encodeSegmentsAdvancedImpl(
+            std::span<const Segment> segs, std::span<std::uint8_t> out,
+            std::span<std::uint8_t> temp, Ecc ecl,
+            int minVersion, int maxVersion, Mask mask, bool boostEcl,
+            PenaltyFunction penaltyScore) noexcept {
+        assert(version_min <= minVersion && minVersion <= maxVersion && maxVersion <= version_max);
+        assert(detail::disjoint(out, temp));
+        assert(out.size() >= buffer_len_for_version(maxVersion));
+        assert(temp.size() >= buffer_len_for_version(maxVersion));
+        QrCode qr{out};
+        if (!qr.encodeBits(segs, temp, ecl, minVersion, maxVersion, mask, boostEcl, penaltyScore))
+            return std::unexpected(EncodeError::DataCapacityExceeded);
+        return qr;
+    }
 
     static constexpr bool fits(Mode m, std::size_t chars, int maxVersion) noexcept {
         const auto sz = Segment::calcBufferSize(m, chars);
@@ -644,9 +729,9 @@ private:
     // The engine: picks the version, builds the bit stream in modules_, computes the
     // error correction in tempBuf, draws the symbol and applies the mask. While
     // drawing, tempBuf also serves as the map of function modules (never masked).
-    constexpr bool encodeSegmentsImpl(std::span<const Segment> segs, std::span<std::uint8_t> tempBuf,
-                                      Ecc ecl, int minVersion, int maxVersion,
-                                      Mask mask, bool boostEcl) noexcept {
+    constexpr bool encodeBits(std::span<const Segment> segs, std::span<std::uint8_t> tempBuf,
+                              Ecc ecl, int minVersion, int maxVersion,
+                              Mask mask, bool boostEcl, PenaltyFunction penaltyScore) noexcept {
         assert(version_min <= minVersion && minVersion <= maxVersion && maxVersion <= version_max);
         assert(0 <= static_cast<int>(ecl) && static_cast<int>(ecl) <= 3);
         assert(static_cast<int>(Mask::auto_) <= static_cast<int>(mask) && static_cast<int>(mask) <= 7);
@@ -729,7 +814,7 @@ private:
                 applyMask(temp, applied, i);
                 applied = i;
                 drawFormatBits(ecl, static_cast<Mask>(i));
-                const long penalty = getPenaltyScore(minPenalty);
+                const long penalty = (this->*penaltyScore)(minPenalty);
                 if (penalty < minPenalty) {
                     mask = static_cast<Mask>(i);
                     minPenalty = penalty;
@@ -1067,8 +1152,7 @@ private:
     // N3 finder-like patterns, N4 dark/light imbalance). With `limit` it stops as soon
     // as the partial sum reaches it: the returned value is then a lower bound of the
     // full penalty (contributions are never negative), enough to discard the mask.
-    [[nodiscard]] constexpr long getPenaltyScore(
-            long limit = std::numeric_limits<long>::max()) const noexcept {
+    [[nodiscard]] constexpr long getPenaltyScore(long limit) const noexcept {
         const int sz = size();
         const auto usz = static_cast<std::size_t>(sz);
         long result = 0;
@@ -1141,11 +1225,152 @@ private:
                                   | static_cast<std::uint32_t>(bytes[i + 3]) << 24);
         for (; i < bytes.size(); i++)
             dark += std::popcount(bytes[i]);
+        return result + balancePenalty(dark, total);
+    }
+
+    // Penalty N4: imbalance between dark and light modules.
+    [[nodiscard]] static constexpr long balancePenalty(int dark, int total) noexcept {
         const int k = static_cast<int>(
             (detail::absLong(dark * 20L - total * 10L) + total - 1) / total) - 1;
         assert(0 <= k && k <= 9);
-        result += k * detail::kPenaltyN4;
-        return result;
+        return k * detail::kPenaltyN4;
+    }
+
+    // Copies row y of the bitmap into `row`. The modules are contiguous bits, so a row
+    // starts in the middle of a byte: each output byte joins two neighbors. It never reads
+    // past the last byte of the row.
+    constexpr void loadRow(int y, detail::Row& row) const noexcept {
+        const std::span<const std::uint8_t> mods = modules_;
+        const auto usz = static_cast<std::size_t>(mods[0]);
+        const std::size_t start = static_cast<std::size_t>(y) * usz;
+        const auto off = static_cast<unsigned>(start & 7u);
+        const std::size_t first = (start >> 3) + 1;
+        const std::size_t last = ((start + usz - 1) >> 3) + 1;
+        const std::size_t rowBytes = (usz + 7) / 8;
+        row.fill(0);
+        for (std::size_t k = 0; k < rowBytes; k++) {
+            const std::uint32_t lo = mods[first + k];
+            const std::uint32_t hi = first + k < last ? mods[first + k + 1] : 0u;
+            const detail::Word b = ((lo | hi << 8) >> off) & 0xFFu;
+            row[k / sizeof(detail::Word)] |= b << (8 * (k % sizeof(detail::Word)));
+        }
+        row[(usz - 1) / detail::kWordBits] &= detail::lowBits(static_cast<int>((usz - 1) % detail::kWordBits) + 1);
+    }
+
+    // N3 for the fast variant, patterns with unit n >= 2: `start` is the beginning of a
+    // dark run on the line that starts at module `base` with stride `step` (1 = row, side
+    // = column). If that run is the 3n center of an n:n:3n:n:n pattern, it counts the
+    // sides with at least 4n light modules (and at least n on the other side). Beyond the
+    // border it is light.
+    [[nodiscard]] constexpr int finderPenaltyLarge(std::size_t base, std::size_t step, int start) const noexcept {
+        const int sz = size();
+        const auto dark = [&](int i) {
+            return 0 <= i && i < sz && getModuleAt(base + static_cast<std::size_t>(i) * step);
+        };
+        int end = start;
+        while (dark(end))
+            end++;
+        if ((end - start) % 3 != 0)
+            return 0;
+        const int n = (end - start) / 3;
+        for (int i = 1; i <= n; i++) {
+            if (dark(start - i) || dark(end - 1 + i) || !dark(start - n - i) || !dark(end - 1 + n + i))
+                return 0;
+        }
+        int before = 0, after = 0;
+        while (before < n * 4 && !dark(start - n * 2 - 1 - before))
+            before++;
+        while (after < n * 4 && !dark(end + n * 2 + after))
+            after++;
+        return (before >= n * 4 && after >= n ? 1 : 0) + (after >= n * 4 && before >= n ? 1 : 0);
+    }
+
+    // Same penalty as getPenaltyScore, with the same meaning of `limit`, computed on whole
+    // words in a single pass over the rows:
+    // - N1: a run of L >= 5 equal modules has L - 4 positions where 5 equal ones begin; the
+    //   penalty L - 2 is that number plus 2 for each group of positions;
+    // - N2: AND of "same as above", for two neighboring columns, and "same as the module on
+    //   the right";
+    // - N3: the pattern with unit 1 is searched with ANDs; larger ones are rare, and
+    //   finderPenaltyLarge checks them where a dark run >= 6 follows 2 light modules.
+    // Vertically the same is done on the last 16 rows, kept in a ring: hence the extra
+    // stack. The 4 rows beyond the bottom border are light.
+    [[nodiscard]] constexpr long getPenaltyScoreFast(long limit) const noexcept {
+        using detail::Row;
+        using detail::Word;
+        constexpr int wordBits = static_cast<int>(detail::kWordBits);
+        const auto count = [](Word w) { return std::popcount(w); };
+        const int sz = size();
+        const auto usz = static_cast<std::size_t>(sz);
+        const std::size_t words = (usz + detail::kWordBits - 1) / detail::kWordBits;
+        std::array<Row, 16> rows{};     // last 16 rows read
+        std::array<Row, 4> same{};      // modules equal to those of the row above, last 4 rows
+        Row prevColumnRuns{};
+        long result = 0;
+        int dark = 0;
+        for (int y = 0; y < sz + 4; y++) {
+            const auto row = [&](int back) -> const Row& { return rows[static_cast<unsigned>(y - back) & 15u]; };
+            Row& cur = rows[static_cast<unsigned>(y) & 15u];
+            int n1 = 0, n2 = 0, n3 = 0;
+            if (y < sz) {
+                loadRow(y, cur);
+                Row& sm = same[static_cast<unsigned>(y) & 3u];
+                Word carry = 0;
+                for (std::size_t i = 0; i < words; i++) {
+                    const int bitsLeft = sz - static_cast<int>(i) * wordBits;
+                    const Word c = cur[i];
+                    const Word lo = i > 0 ? cur[i - 1] : Word{0};
+                    const Word hi = i + 1 < words ? cur[i + 1] : Word{0};
+                    const auto right = [&](int k) { return static_cast<Word>((c >> k) | (hi << (wordBits - k))); };
+                    const auto left  = [&](int k) { return static_cast<Word>((c << k) | (lo >> (wordBits - k))); };
+                    dark += count(c);
+                    const Word r1 = right(1), r5 = right(5), l1 = left(1);
+                    const Word mid = right(2) & right(3) & right(4);
+                    const Word allDark = c & r1 & mid;
+                    const Word anyDark = c | r1 | right(2) | right(3) | right(4);
+                    const Word runs = (allDark | ~anyDark) & detail::lowBits(bitsLeft - 4);
+                    n1 += count(runs) + 2 * count(runs & ~((runs << 1) | carry));
+                    carry = runs >> (wordBits - 1);
+                    const Word finder = c & ~r1 & mid & ~r5 & right(6) & ~right(7) & ~l1;
+                    if (finder != 0) {
+                        n3 += count(finder & ~(left(2) | left(3) | left(4)));
+                        n3 += count(finder & ~(right(8) | right(9) | right(10)));
+                    }
+                    for (Word w = allDark & r5 & ~l1 & ~left(2); w != 0; w &= w - 1)
+                        n3 += finderPenaltyLarge(static_cast<std::size_t>(y) * usz, 1,
+                                                 static_cast<int>(i) * wordBits + std::countr_zero(w));
+                    sm[i] = y > 0 ? static_cast<Word>(~(c ^ row(1)[i]) & detail::lowBits(bitsLeft)) : Word{0};
+                }
+                for (std::size_t i = 0; i < words; i++) {
+                    const Word c = cur[i];
+                    const Word hi = i + 1 < words ? cur[i + 1] : Word{0};
+                    const Word smHi = i + 1 < words ? sm[i + 1] : Word{0};
+                    const Word equalRight = ~(c ^ ((c >> 1) | (hi << (wordBits - 1))))
+                                            & detail::lowBits(sz - 1 - static_cast<int>(i) * wordBits);
+                    n2 += count(sm[i] & ((sm[i] >> 1) | (smHi << (wordBits - 1))) & equalRight);
+                    const Word runs = same[0][i] & same[1][i] & same[2][i] & same[3][i];
+                    n1 += count(runs) + 2 * count(runs & ~prevColumnRuns[i]);
+                    prevColumnRuns[i] = runs;
+                }
+            } else {
+                cur.fill(0);
+            }
+            for (std::size_t i = 0; i < words; i++) {
+                const Word finder = ~row(3)[i] & row(4)[i] & ~row(5)[i] & row(6)[i] & row(7)[i] & row(8)[i]
+                                    & ~row(9)[i] & row(10)[i] & ~row(11)[i];
+                if (finder != 0) {
+                    n3 += count(finder & ~(row(0)[i] | row(1)[i] | row(2)[i]));
+                    n3 += count(finder & ~(row(12)[i] | row(13)[i] | row(14)[i]));
+                }
+                for (Word w = row(0)[i] & row(1)[i] & row(2)[i] & row(3)[i] & row(4)[i] & row(5)[i]
+                              & ~row(6)[i] & ~row(7)[i]; w != 0; w &= w - 1)
+                    n3 += finderPenaltyLarge(i * detail::kWordBits + static_cast<std::size_t>(std::countr_zero(w)),
+                                             usz, y - 5);
+            }
+            result += n1 + n2 * detail::kPenaltyN2 + n3 * detail::kPenaltyN3;
+            if (result >= limit) return result;
+        }
+        return result + balancePenalty(dark, sz * sz);
     }
 
     static constexpr int finderPenaltyCountPatterns(const detail::RunHistory& runHistory) noexcept {
@@ -1314,6 +1539,14 @@ static_assert([] {
            (*qr)[0, 0] &&
            (*qr)[20, 0] &&
            (*qr)[0, 20];
+}());
+
+// The fast variant picks the same mask and gives the same symbol as the compact one.
+static_assert([] {
+    std::array<std::uint8_t, buffer_len_for_version(1)> a{}, b{}, t{};
+    const auto x = QrCode::encodeText<Variant::compact>("HELLO WORLD", a, t, Ecc::low, 1, 1);
+    const auto y = QrCode::encodeText<Variant::fast>("HELLO WORLD", b, t, Ecc::low, 1, 1);
+    return x && y && x->mask() == y->mask() && std::ranges::equal(x->data(), y->data());
 }());
 
 // Byte-mode text at compile time (through the copy into `temp`): 21 bytes do not fit

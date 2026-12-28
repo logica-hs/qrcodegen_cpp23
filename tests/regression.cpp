@@ -8,9 +8,14 @@
 #define QRCODEGEN_ENABLE_SELF_TESTS
 #include "qrcodegen.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
+#include <limits>
+#include <random>
+#include <span>
 #include <string_view>
+#include <vector>
 
 namespace {
 using namespace qrcodegen;
@@ -64,6 +69,9 @@ bool compare_paths(std::string_view text, Ecc ecc, Mask mask, bool boost) {
     const std::span<const Segment> segments{&seg, text.empty() ? std::size_t{0} : std::size_t{1}};
     const auto explicit_segments = QrCode::encodeSegmentsAdvanced(segments, b, u, ecc, 1, 2, mask, boost);
     if (!direct || !explicit_segments || direct->size() != explicit_segments->size()) return false;
+    std::array<std::uint8_t, capacity> f{}, g{};
+    const auto fast = QrCode::encodeText<Variant::fast>(text, f, g, ecc, 1, 2, mask, boost);
+    if (!fast || fast->mask() != direct->mask() || !std::ranges::equal(fast->data(), direct->data())) return false;
     const auto x = direct->data(), y = explicit_segments->data();
     return x.size() == y.size() && std::ranges::equal(x, y);
 }
@@ -143,7 +151,59 @@ constexpr bool accessors() {
 static_assert(accessors());
 } // namespace
 
+// Penalty of the two variants on purpose-built bitmaps (not real QR Codes): runs and
+// finder-like patterns of every size, by row and by column, also across the border and with
+// one wrong length. Real QR Codes hardly contain any with unit >= 2.
+namespace qrcodegen {
+struct QrCodeTestAccess {
+    static bool same_penalty() {
+        std::mt19937 rng{20261228};
+        const auto pick = [&](int lo, int hi) { return lo + static_cast<int>(rng() % static_cast<unsigned>(hi - lo + 1)); };
+        std::vector<std::uint8_t> bits(buffer_len_max);
+        for (int c = 0; c < 20000; ++c) {
+            const int version = c % 4 != 0 ? pick(1, 8) : pick(1, 40), sz = version * 4 + 17;
+            const auto used = std::span{bits}.first(buffer_len_for_version(version));
+            std::ranges::fill(used, std::uint8_t{0});
+            used[0] = static_cast<std::uint8_t>(sz);
+            const bool columns = pick(0, 1) != 0;
+            const int maxUnit = std::max(1, pick(0, 1) != 0 ? 3 : sz / 9);
+            for (int line = 0; line < sz; ++line) {
+                int pos = 0;
+                const auto run = [&](int length, bool dark) {
+                    for (; length > 0 && pos < sz; --length, ++pos) {
+                        const auto i = static_cast<std::size_t>(columns ? pos * sz + line : line * sz + pos);
+                        if (dark) used[(i >> 3) + 1] |= static_cast<std::uint8_t>(1u << (i & 7u));
+                    }
+                };
+                while (pos < sz) {
+                    if (pick(0, 3) == 0) {
+                        const int u = pick(1, maxUnit);
+                        std::array<int, 7> lengths{u * pick(3, 5), u, u, 3 * u, u, u, u * pick(3, 5)};
+                        if (pick(0, 7) == 0) ++lengths[static_cast<std::size_t>(pick(0, 6))];
+                        for (std::size_t i = 0; i < lengths.size(); ++i) run(lengths[i], i % 2 != 0);
+                    }
+                    run(pick(1, 9), true);
+                    run(pick(1, 3), false);
+                }
+            }
+            const QrCode qr{used};
+            constexpr long none = std::numeric_limits<long>::max();
+            const long full = qr.getPenaltyScore(none);
+            if (qr.getPenaltyScoreFast(none) != full) return false;
+            // With a limit, the two variants must reject the same masks.
+            const long limit = 1 + static_cast<long>(rng() % static_cast<unsigned long>(full + 50));
+            if ((qr.getPenaltyScore(limit) >= limit) != (qr.getPenaltyScoreFast(limit) >= limit)) return false;
+        }
+        return true;
+    }
+};
+} // namespace qrcodegen
+
 int main() {
+    if (!qrcodegen::QrCodeTestAccess::same_penalty()) {
+        std::fputs("The compact and fast variants give different penalties\n", stderr);
+        return 1;
+    }
     if (!text_in_temp() || !accessors()) {
         std::fputs("Text inside temp, or version/ecc/mask: wrong result\n", stderr);
         return 1;
