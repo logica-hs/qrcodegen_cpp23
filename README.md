@@ -10,10 +10,11 @@ by Project Nayuki, written for embedded firmware and usable anywhere.
 - **Type-safe API**: `enum class`, `std::span`, `std::expected` for errors.
 - **Fully `constexpr`**: a QR Code can be computed by the compiler and stored in
   read-only data — including text in byte mode.
-- **Same output as the C library**: checked module by module against Nayuki's C
-  implementation on 4,680 cases (see [Verification](#verification)).
-- **About 2.5–3.3× faster** than the C library built with the same compiler and
-  options (see [Performance](#performance)).
+- **Same output as Nayuki's libraries**: checked module by module against the C
+  library on 4,680 cases and against the C++ library on 3,000 random multi-segment
+  symbols (see [Verification](#verification)).
+- **About 2.8–3.5× faster than the C library and 3.4–6× faster than the C++ library**,
+  built with the same compiler and options (see [Performance](#performance)).
 
 We use it in two places: the firmware of an ESP32-S3 industrial bridge, which
 shows a setup QR Code on a small LCD, and DWeb, the companion application
@@ -123,6 +124,9 @@ with `boostEcl` the error correction level is raised as long as it still fits.
 | Member | Returns |
 |---|---|
 | `qr.size()` | side length in modules (21..177) |
+| `qr.version()` | version of the symbol (1..40) |
+| `qr.ecc()` | actual error correction level: `boostEcl` can raise the requested one |
+| `qr.mask()` | mask applied (`m0`..`m7`), also after `Mask::auto_` |
 | `qr[x, y]` | `true` for a dark module; `false` outside the symbol |
 | `qr.data()` | the bytes of `out` used by this version (layout above) |
 
@@ -148,6 +152,8 @@ The factories:
   `bitLength`. With `NDEBUG` a violated precondition is undefined behavior.
   `makeNumericInto`, `makeAlphanumericInto` and `makeEciInto` are unchecked in the
   same way (content and buffer size).
+- **The text may live in `temp`**: `encodeText` packs it in place, and the encoding
+  then overwrites it. It must not live in `out`.
 - **Lengths are checked even with `NDEBUG`**: `makeBytes` with more than 4,095
   bytes, or a hand-built `Segment` whose `numChars` or `bitLength` is out of range,
   makes the encoding return `DataCapacityExceeded`.
@@ -160,22 +166,35 @@ The factories:
 
 ## Performance
 
-Average time per encoding with automatic mask selection, against Nayuki's C library
-built with the same compiler and options — `NDEBUG` on **both** sides — on the
-same x64 PC:
+Average time per encoding with automatic mask selection, against Nayuki's original C
+and C++ libraries built with the same compiler and options — `NDEBUG` on **all**
+sides — on the same x64 PC:
 
-| Compiler | Case | C library | This header | Ratio |
-|---|---|---|---|---|
-| MSVC 2026 `/O2 /DNDEBUG` | setup URL (45 bytes, version 3) | 0.24 ms | 0.09 ms | 2.5–2.7× |
-| MSVC 2026 `/O2 /DNDEBUG` | 2953 bytes, version 40 | 9.3 ms | 3.25 ms | 2.8–2.9× |
-| GCC 15.2 `-O2 -DNDEBUG` (Linux) | setup URL (45 bytes, version 3) | 0.15 ms | 0.045 ms | 3.2–3.3× |
-| GCC 15.2 `-O2 -DNDEBUG` (Linux) | 2953 bytes, version 40 | 6.2 ms | 1.9 ms | 3.2–3.3× |
+| Compiler | Case | C library | C++ library | This header | vs C | vs C++ |
+|---|---|---|---|---|---|---|
+| MSVC 2026 `/O2 /DNDEBUG` | setup URL (45 bytes, version 3) | 0.22 ms | 0.28 ms | 0.08 ms | 2.8–3.0× | 3.6–3.8× |
+| MSVC 2026 `/O2 /DNDEBUG` | 2953 bytes, version 40 | 8.9 ms | 9.9 ms | 2.9 ms | 3.1–3.4× | 3.4–3.6× |
+| GCC 15.2 `-O2 -DNDEBUG` (Linux) | setup URL (45 bytes, version 3) | 0.17 ms | 0.29 ms | 0.05 ms | 3.2–3.4× | 5.6–6.0× |
+| GCC 15.2 `-O2 -DNDEBUG` (Linux) | 2953 bytes, version 40 | 7.5 ms | 10.8 ms | 2.1 ms | 3.5× | 5.2–5.3× |
 
-Times are from one run; the ratio is the range seen over several runs. Building the
-C library without `NDEBUG` makes it about 30% slower and inflates the ratio, so
-measure both sides with the same flags. Nothing here was measured on a
-microcontroller; on other processors the absolute times differ — run
-`tests/vs_nayuki.cpp` to measure yours.
+Measured in December 2026, running the three libraries in turn. Times are typical
+values; each ratio is the range of the medians of three series. Building
+Nayuki's libraries without `NDEBUG` makes them slower and inflates the ratio, so measure
+all sides with the same flags. Nothing here was measured on a microcontroller; on other
+processors the absolute times differ — run `tests/vs_nayuki.cpp` and
+`tests/vs_nayuki_cpp.cpp` to measure yours.
+
+Memory and code size compared with the C++ library:
+
+| | C++ library | This header |
+|---|---|---|
+| Heap, setup URL (GCC, x64) | 93 allocations, 4.4 KB peak | none |
+| Heap, 2953 bytes, version 40 (GCC, x64) | 484 allocations, 46 KB peak | none |
+| Buffers provided by the caller | none | 2 × `buffer_len_for_version(maxVersion)`: 2 × 107 bytes for version 3, 2 × 3,918 for version 40 |
+| Code for ESP32-S3 (GCC 15.2 `-O2`) | 20.8 KB (whole library, needs exceptions) | 9.3 KB (`encodeText`, no exceptions) |
+
+The C++ library returns a self-contained object and reports misuse with exceptions; this
+header returns a view over your buffer and checks preconditions with `assert`.
 
 Where the gain comes from:
 
@@ -195,7 +214,8 @@ Where the gain comes from:
   copied a byte at a time;
 - **no reloads**: loops that write the bitmap keep their spans in local variables,
   so the compiler does not reload them after every byte store;
-- **clearing** limited to the chosen version, not the whole buffer.
+- **clearing** limited to the chosen version, not the whole buffer, and none at all
+  before packing bits.
 
 On targets without a `popcount` instruction (such as the Xtensa ESP32-S3) the ring
 history and the 4-byte `popcount` also remove a `memmove` call at every color change
@@ -212,9 +232,15 @@ header's buffers are filled with garbage before each encoding, to catch any
 dependency on zeroed memory. Result: **4,680 cases, 0 mismatches**, with GCC and
 MSVC, with and without `NDEBUG`, and under AddressSanitizer + UBSan. A deliberately broken mask formula is caught at once.
 
+`tests/vs_nayuki_cpp.cpp` compares the header with Nayuki's **C++** library on random
+symbols made of 0 to 5 segments of every mode (numeric, alphanumeric, byte, kanji, ECI),
+with random versions, ECC levels, masks and boost. Besides the modules it compares
+version, actual ECC level and mask. Result: **3,000 cases (2,155 with several segments,
+222 too long), 0 mismatches**, with the same compilers and sanitizers.
+
 `tests/regression.cpp` checks the segment factories bit by bit (numeric,
 alphanumeric, ECI at 127/128/16383/16384/999999) and that `encodeText` gives the
-same bytes as the equivalent explicit segments.
+same bytes as the equivalent explicit segments, also when the text lives in `temp`.
 
 The header also contains compile-time self-tests (GF(2⁸) tables, Reed–Solomon
 divisors without zero coefficients, the mask table against the formulas of the
@@ -227,9 +253,11 @@ standard on all 177×177 modules, full encodings, reused buffers). They are off 
 
 ### Running the tests
 
-The differential test needs `qrcodegen.c` and `qrcodegen.h` from
-[nayuki/QR-Code-generator](https://github.com/nayuki/QR-Code-generator) (folder
-`c/`), copied into `tests/nayuki/`.
+The differential tests need Nayuki's sources from
+[nayuki/QR-Code-generator](https://github.com/nayuki/QR-Code-generator): `qrcodegen.c`
+and `qrcodegen.h` (folder `c/`) copied into `tests/nayuki/`, `qrcodegen.cpp` and
+`qrcodegen.hpp` (folder `cpp/`) copied into `tests/nayuki_cpp/`. The C++ library uses the
+same namespace as this header, so it is compiled with `qrcodegen` renamed to `nayuki`.
 
 GCC:
 
@@ -237,6 +265,8 @@ GCC:
 g++ -std=c++23 -O2 -Wall -Wextra -I. tests/regression.cpp -o qr-regression && ./qr-regression
 gcc -O2 -DNDEBUG -c tests/nayuki/qrcodegen.c -o qrcodegen_c.o
 g++ -std=c++23 -O2 -DNDEBUG -Wall -Wextra -I. -Itests/nayuki tests/vs_nayuki.cpp qrcodegen_c.o -o qr-vs-nayuki && ./qr-vs-nayuki
+g++ -std=c++23 -O2 -DNDEBUG -Dqrcodegen=nayuki -c tests/nayuki_cpp/qrcodegen.cpp -o qrcodegen_cpp.o
+g++ -std=c++23 -O2 -DNDEBUG -Wall -Wextra -I. tests/vs_nayuki_cpp.cpp qrcodegen_cpp.o -o qr-vs-nayuki-cpp && ./qr-vs-nayuki-cpp
 ```
 
 MSVC (x64 Native Tools Command Prompt):
@@ -245,11 +275,13 @@ MSVC (x64 Native Tools Command Prompt):
 cl /nologo /std:c++23 /permissive- /W4 /WX /O2 /EHsc /I. tests\regression.cpp /Fe:qr-regression.exe
 cl /nologo /c /O2 /DNDEBUG /TC tests\nayuki\qrcodegen.c /Fo:qrcodegen_c.obj
 cl /nologo /std:c++23 /permissive- /W4 /WX /O2 /DNDEBUG /EHsc /I. /Itests\nayuki tests\vs_nayuki.cpp qrcodegen_c.obj /Fe:qr-vs-nayuki.exe
-qr-regression.exe && qr-vs-nayuki.exe
+cl /nologo /c /std:c++23 /O2 /DNDEBUG /EHsc /Dqrcodegen=nayuki tests\nayuki_cpp\qrcodegen.cpp /Fo:qrcodegen_cpp.obj
+cl /nologo /std:c++23 /permissive- /W4 /WX /O2 /DNDEBUG /EHsc /I. tests\vs_nayuki_cpp.cpp qrcodegen_cpp.obj /Fe:qr-vs-nayuki-cpp.exe
+qr-regression.exe && qr-vs-nayuki.exe && qr-vs-nayuki-cpp.exe
 ```
 
 The `NDEBUG` builds above are the ones for timing; for the module comparison, build
-`vs_nayuki.cpp` without `NDEBUG` as well, so the asserts run.
+both programs without `NDEBUG` as well, so the asserts run.
 
 ## License and credits
 

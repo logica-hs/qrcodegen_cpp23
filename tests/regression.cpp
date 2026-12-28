@@ -112,9 +112,42 @@ bool disjoint_cases() {
         && !detail::disjoint(s.subspan(10, 5), s.subspan(12, 1))
         && detail::disjoint(s.first(0), s);
 }
+// Text living in the `temp` buffer, at several offsets: numeric and alphanumeric text is
+// packed in place, and the QR Code must match the one from an external text.
+bool text_in_temp() {
+    constexpr auto cap = buffer_len_for_version(4);
+    for (std::string_view text : {"12345678", "1234567", "123456", "HELLO WORLD", "HELLO WORLD1", "hello"})
+        for (std::size_t offset : {std::size_t{0}, std::size_t{1}, std::size_t{5}, cap - text.size()}) {
+            std::array<std::uint8_t, cap> a{}, t{}, b{}, u{};
+            b.fill(0xA5); u.fill(0xFF);
+            for (std::size_t i = 0; i < text.size(); ++i)
+                u[offset + i] = static_cast<std::uint8_t>(text[i]);
+            const std::string_view inside{reinterpret_cast<const char*>(u.data()) + offset, text.size()};
+            const auto x = QrCode::encodeText(text, a, t, Ecc::low, 1, 4);
+            const auto y = QrCode::encodeText(inside, b, u, Ecc::low, 1, 4);
+            if (!x || !y || !std::ranges::equal(x->data(), y->data())) return false;
+        }
+    return true;
+}
+
+// version(), ecc() and mask() return the actual values: "1234" fits version 1 even with
+// ECC high, so boostEcl raises the level.
+constexpr bool accessors() {
+    std::array<std::uint8_t, buffer_len_for_version(2)> b{}, t{};
+    const auto boosted = QrCode::encodeText("1234", b, t, Ecc::low, 1, 2, Mask::m5, true);
+    if (!boosted || boosted->version() != 1 || boosted->ecc() != Ecc::high || boosted->mask() != Mask::m5)
+        return false;
+    const auto plain = QrCode::encodeText("1234", b, t, Ecc::medium, 2, 2, Mask::m0, false);
+    return plain && plain->version() == 2 && plain->ecc() == Ecc::medium && plain->mask() == Mask::m0;
+}
+static_assert(accessors());
 } // namespace
 
 int main() {
+    if (!text_in_temp() || !accessors()) {
+        std::fputs("Text inside temp, or version/ecc/mask: wrong result\n", stderr);
+        return 1;
+    }
     if (!factory_cases() || !bytes_too_long() || !bytes_max_fits()) {
         std::fputs("Byte-mode segments at the limit: wrong result\n", stderr);
         return 1;

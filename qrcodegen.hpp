@@ -38,21 +38,26 @@
  * - Requires C++23 (std::expected, multidimensional operator[], std::unreachable,
  *   if consteval). Compiles cleanly with GCC 15 and MSVC 2026.
  *
- * Performance. Average time per encoding with automatic mask selection, compared
- * to the original C library built with the same compiler and the same options,
- * NDEBUG included for both (same x64 PC):
+ * Performance. Average time per encoding with automatic mask selection, compared to
+ * Nayuki's two original libraries, C and C++, built with the same compiler and the
+ * same options, NDEBUG included for all (same x64 PC, December 2026):
  *
- *   compiler                 case                    C library   this header   ratio
- *   MSVC 2026 /O2            setup URL (45 bytes,      0.24 ms      0.09 ms     2.5-2.7x
- *                            version 3)
- *   MSVC 2026 /O2            2953 bytes, version 40    9.3 ms       3.25 ms     2.8-2.9x
- *   GCC 15.2 -O2 (Linux)     setup URL                 0.15 ms      0.045 ms    3.2-3.3x
- *   GCC 15.2 -O2 (Linux)     2953 bytes, version 40    6.2 ms       1.9 ms      3.2-3.3x
+ *   case                        C library      C++ library      this header
+ *   MSVC 2026 /O2
+ *     URL, 45 bytes, vers. 3   0.22 ms (2.9x)   0.28 ms (3.7x)   0.08 ms
+ *     2953 bytes, vers. 40      8.9 ms (3.1x)    9.9 ms (3.4x)    2.9 ms
+ *   GCC 15.2 -O2 (Linux)
+ *     URL, 45 bytes, vers. 3   0.17 ms (3.4x)   0.29 ms (5.6x)   0.05 ms
+ *     2953 bytes, vers. 40      7.5 ms (3.5x)   10.8 ms (5.2x)    2.1 ms
+ *
+ * In parentheses, how many times faster this header is (median of three series: it
+ * changes by up to 8% from one series to another). The C++ library also uses the heap:
+ * 93 allocations and a 4.4 KB peak for the URL, 484 and 46 KB for version 40 (GCC).
  *
  * On another processor (such as a microcontroller) the absolute times change and
  * none of these numbers was measured there: the ratio shows the order of magnitude
- * of the gain, not a measurement for that platform. The numbers are produced by
- * tests/vs_nayuki.cpp.
+ * of the gain, not a measurement for that platform. The times can be measured again
+ * with tests/vs_nayuki.cpp and tests/vs_nayuki_cpp.cpp.
  *
  * Where the gain comes from, in the hot paths:
  * - mask selection: the bitmap goes from one mask to the next with ONE XOR pass
@@ -76,9 +81,10 @@
  * asserts check that `out` and `temp` do not overlap, that segment data does not
  * live in `out`, and that it is as long as it claims.
  *
- * Correctness: tests/vs_nayuki.cpp compares this header, module by module, with
- * Nayuki's C library over thousands of combinations of data, error correction
- * level, mask and version, with the buffers dirtied before every encoding.
+ * Correctness, with the buffers dirtied before every encoding and a module-by-module
+ * comparison: tests/vs_nayuki.cpp uses Nayuki's C library on 4,680 combinations of
+ * data, error correction level, mask and version; tests/vs_nayuki_cpp.cpp uses the C++
+ * library on 3,000 random symbols of 0 to 5 segments of every mode.
  */
 
 #pragma once
@@ -365,9 +371,11 @@ inline constexpr std::array<std::array<std::uint32_t, 12>, 8> kMaskRows = [] {
 // bitLen of buf, and advances bitLen. val is aligned inside a uint32_t so that its
 // first bit lands on the free position of the current byte: with at most 7 bits
 // already used + 16 new ones, at most 3 bytes are touched, with no loop.
-// It writes with OR, so the destination must be cleared: the make*Into factories
-// and encodeSegmentsImpl clear before writing, because callers (embedded firmware
-// in particular) reuse the same buffers for every encoding.
+// A byte already started is completed with OR, a new one is assigned: whatever the
+// buffer held beyond bitLen does not matter, so it need not be cleared first (callers,
+// embedded firmware in particular, reuse the same buffers for every encoding). It never
+// writes past the last byte holding bits of val: encoding a text that lives in the
+// destination buffer relies on this (see makeNumericInto).
 constexpr void appendBitsTo(std::span<std::uint8_t> buf, int& bitLen,
                             std::uint32_t val, int numBits) noexcept {
     assert(0 <= numBits && numBits <= 16 && (val >> numBits) == 0);
@@ -376,11 +384,12 @@ constexpr void appendBitsTo(std::span<std::uint8_t> buf, int& bitLen,
     const int total = (bitLen & 7) + numBits;
     const std::uint32_t packed = val << (32 - total);
     const std::size_t idx = static_cast<std::size_t>(bitLen) >> 3;
-    buf[idx] |= static_cast<std::uint8_t>(packed >> 24);
+    const auto head = static_cast<std::uint8_t>(packed >> 24);
+    buf[idx] = (bitLen & 7) != 0 ? static_cast<std::uint8_t>(buf[idx] | head) : head;
     if (total > 8)
-        buf[idx + 1] |= static_cast<std::uint8_t>(packed >> 16);
+        buf[idx + 1] = static_cast<std::uint8_t>(packed >> 16);
     if (total > 16)
-        buf[idx + 2] |= static_cast<std::uint8_t>(packed >> 8);
+        buf[idx + 2] = static_cast<std::uint8_t>(packed >> 8);
     bitLen += numBits;
 }
 
@@ -419,6 +428,9 @@ struct Segment {
             reinterpret_cast<const std::uint8_t*>(text.data()), text.size()});
     }
 
+    // Packs the digits into `buf`. The text may live inside `buf`: 3 digits become 10
+    // bits (and 2 alphanumeric characters 11), so writing never overtakes reading. In
+    // that case the text is overwritten.
     [[nodiscard]] static constexpr Segment makeNumericInto(
             std::string_view digits, std::span<std::uint8_t> buf) noexcept {
         assert(isNumeric(digits));
@@ -426,9 +438,6 @@ struct Segment {
         assert(required.has_value());
         assert(buf.size() >= *required);
         Segment result{Mode::numeric, static_cast<int>(digits.size()), 0, {}};
-        // appendBitsTo writes with OR: the used part is cleared, because the buffer
-        // may still hold leftovers of a previous encoding.
-        std::ranges::fill(buf.first(*required), std::uint8_t{0});
         std::uint32_t accumData = 0;
         int accumCount = 0;
         for (const char c : digits) {
@@ -446,6 +455,7 @@ struct Segment {
         return result;
     }
 
+    // Same as makeNumericInto, for alphanumeric text.
     [[nodiscard]] static constexpr Segment makeAlphanumericInto(
             std::string_view text, std::span<std::uint8_t> buf) noexcept {
         assert(isAlphanumeric(text));
@@ -453,7 +463,6 @@ struct Segment {
         assert(required.has_value());
         assert(buf.size() >= *required);
         Segment result{Mode::alphanumeric, static_cast<int>(text.size()), 0, {}};
-        std::ranges::fill(buf.first(*required), std::uint8_t{0});
         std::uint32_t accumData = 0;
         int accumCount = 0;
         for (const char c : text) {
@@ -509,8 +518,8 @@ struct Segment {
 class QrCode {
 public:
     // The returned QrCode is a view over `out`, which must not be overwritten while
-    // the QrCode object is in use. `out` and `temp` must not overlap; the text must
-    // not live in `out` (at compile time it is copied into `temp`).
+    // the QrCode object is in use. `out` and `temp` must not overlap, and the text must
+    // not live in `out`. It may live in `temp`, which the encoding overwrites.
     // The mode (numeric, alphanumeric, byte) is chosen automatically from the content.
     [[nodiscard]] static constexpr std::expected<QrCode, EncodeError> encodeText(
             std::string_view text, std::span<std::uint8_t> out, std::span<std::uint8_t> temp,
@@ -598,6 +607,15 @@ public:
         return modules_[0];
     }
 
+    // Version of the symbol (1..40).
+    [[nodiscard]] constexpr int version() const noexcept { return (size() - 17) / 4; }
+
+    // Actual error correction level: with boostEcl it can be higher than the requested one.
+    [[nodiscard]] constexpr Ecc ecc() const noexcept { return ecl_; }
+
+    // Mask applied (m0..m7), also when Mask::auto_ was requested.
+    [[nodiscard]] constexpr Mask mask() const noexcept { return mask_; }
+
     // Module (x, y): `true` = dark. Outside the symbol it returns `false`.
     [[nodiscard]] constexpr bool operator[](int x, int y) const noexcept {
         const int sz = modules_[0];
@@ -613,6 +631,8 @@ public:
 
 private:
     std::span<std::uint8_t> modules_;
+    Ecc ecl_ = Ecc::low;
+    Mask mask_ = Mask::auto_;
 
     explicit constexpr QrCode(std::span<std::uint8_t> buf) noexcept : modules_(buf) {}
 
@@ -650,6 +670,8 @@ private:
             }
         }
 
+        ecl_ = ecl;
+
 #ifndef NDEBUG
         // Segment data is read while the bit stream is written into modules_: it must
         // not live there, and it must hold at least bitLength bits.
@@ -659,10 +681,6 @@ private:
         }
 #endif
 
-        // Only the part used by the chosen version is cleared: the rest of the buffer
-        // does not belong to the QR Code (data() and operator[] never read it), and
-        // clearing it would cost up to ~3.9 KB for a small symbol in a version-40 buffer.
-        std::ranges::fill(modules_.first(buffer_len_for_version(version)), std::uint8_t{0});
         int bitLen = 0;
         // Header of each segment (mode + character count), then its data one byte at a
         // time, then any trailing bits that do not make up a whole byte.
@@ -722,10 +740,12 @@ private:
                 applyMask(temp, applied, static_cast<int>(mask));
                 drawFormatBits(ecl, mask);
             }
+            mask_ = mask;
             return true;
         }
         applyMask(temp, -1, static_cast<int>(mask));
         drawFormatBits(ecl, mask);
+        mask_ = mask;
         return true;
     }
 
